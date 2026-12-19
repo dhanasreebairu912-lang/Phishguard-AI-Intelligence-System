@@ -1,0 +1,6 @@
+{
+  "name": "PhishGuard",
+  "description": "AI-powered scam detection and threat analysis platform combining URL threat intelligence, structured AI reasoning, verified scam pattern memory, human review workflows, and English/Telugu voice alerts.",
+  "requestFramePermissions": ["camera"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

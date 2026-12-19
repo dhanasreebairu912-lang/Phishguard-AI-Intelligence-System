@@ -1,0 +1,87 @@
+{
+  "name": "PhishGuard - Verified Human Review Retention",
+  "nodes": [
+    {
+      "id": "webhook-review",
+      "name": "Secure Human Review Webhook",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [180, 260],
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "phishguard-review",
+        "responseMode": "responseNode",
+        "authentication": "headerAuth"
+      }
+    },
+    {
+      "id": "validate-reviewer",
+      "name": "Validate Reviewer & Decision",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [420, 260],
+      "parameters": {
+        "jsCode": "const b = $json.body || {};\nif (!b.report_id || !b.reviewer_name) { throw new Error('report_id and reviewer_name are required'); }\nif (!['CONFIRMED_SCAM', 'NOT_CONFIRMED'].includes(b.decision)) { throw new Error('Invalid decision'); }\nreturn [{ json: { ...b, retain: b.decision === 'CONFIRMED_SCAM' && b.retain_to_memory === true } }];"
+      }
+    },
+    {
+      "id": "update-db",
+      "name": "Record Review in PostgreSQL",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.4,
+      "position": [680, 260],
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "INSERT INTO audit_logs (actor, action, details) VALUES ($1, 'HUMAN_REVIEW_WEBHOOK', $2::jsonb);"
+      }
+    },
+    {
+      "id": "if-retain",
+      "name": "Only Retain CONFIRMED_SCAM",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [920, 260],
+      "parameters": {
+        "conditions": {
+          "boolean": [{ "value1": "={{ $json.retain }}", "value2": true }]
+        }
+      }
+    },
+    {
+      "id": "hindsight-retain",
+      "name": "Hindsight Retain Sanitized Pattern",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [1180, 180],
+      "onError": "continueRegularOutput",
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $env.HINDSIGHT_BASE_URL }}/v1/banks/verified_scam_patterns/retain",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ content: $json.sanitized_pattern, metadata: { report_id: $json.report_id, verification_source: 'human_review', reviewer: $json.reviewer_name, verified_at: new Date().toISOString() } }) }}"
+      }
+    },
+    {
+      "id": "respond-review",
+      "name": "Return Review Confirmation",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [1440, 260],
+      "parameters": { "respondWith": "json", "responseBody": "={{ JSON.stringify({ status: 'recorded', retained: $json.retain }) }}" }
+    }
+  ],
+  "connections": {
+    "Secure Human Review Webhook": { "main": [[{ "node": "Validate Reviewer & Decision", "type": "main", "index": 0 }]] },
+    "Validate Reviewer & Decision": { "main": [[{ "node": "Record Review in PostgreSQL", "type": "main", "index": 0 }]] },
+    "Record Review in PostgreSQL": { "main": [[{ "node": "Only Retain CONFIRMED_SCAM", "type": "main", "index": 0 }]] },
+    "Only Retain CONFIRMED_SCAM": {
+      "main": [
+        [{ "node": "Hindsight Retain Sanitized Pattern", "type": "main", "index": 0 }],
+        [{ "node": "Return Review Confirmation", "type": "main", "index": 0 }]
+      ]
+    },
+    "Hindsight Retain Sanitized Pattern": { "main": [[{ "node": "Return Review Confirmation", "type": "main", "index": 0 }]] }
+  },
+  "settings": { "executionOrder": "v1" }
+}

@@ -1,0 +1,141 @@
+version: "3.9"
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-phishguard}
+      POSTGRES_USER: ${POSTGRES_USER:-phishguard}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
+    volumes:
+      - pg_data:/var/lib/postgresql/data
+      - ./database/schema.sql:/docker-entrypoint-initdb.d/01_schema.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-phishguard} -d ${POSTGRES_DB:-phishguard}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks:
+      - phishguard_internal
+
+  ollama:
+    image: ollama/ollama:latest
+    restart: unless-stopped
+    volumes:
+      - ollama_data:/root/.ollama
+    ports:
+      - "127.0.0.1:11434:11434"
+    networks:
+      - phishguard_internal
+
+  # Configure your Hindsight image/tag according to the official Hindsight deployment docs
+  hindsight:
+    image: ghcr.io/vectorize-io/hindsight:latest
+    restart: unless-stopped
+    environment:
+      HINDSIGHT_API_KEY: ${HINDSIGHT_API_KEY:-}
+      HINDSIGHT_LLM_PROVIDER: ollama
+      HINDSIGHT_LLM_BASE_URL: http://ollama:11434
+      HINDSIGHT_LLM_MODEL: ${OLLAMA_MODEL:-llama3.1:8b}
+    ports:
+      - "127.0.0.1:8888:8888"
+    depends_on:
+      - ollama
+    networks:
+      - phishguard_internal
+
+  clamav:
+    image: clamav/clamav:stable
+    restart: unless-stopped
+    volumes:
+      - clamav_data:/var/lib/clamav
+    networks:
+      - phishguard_internal
+
+  file_processor:
+    build:
+      context: ./file_processor
+    restart: unless-stopped
+    environment:
+      MAX_UPLOAD_SIZE_BYTES: ${MAX_UPLOAD_SIZE_BYTES:-10485760}
+      CLAMAV_HOST: clamav
+      CLAMAV_PORT: 3310
+    read_only: true
+    tmpfs:
+      - /tmp:size=64m,noexec,nosuid,nodev
+    security_opt:
+      - no-new-privileges:true
+    networks:
+      - phishguard_internal
+
+  n8n:
+    image: n8nio/n8n:latest
+    restart: unless-stopped
+    environment:
+      N8N_BASIC_AUTH_ACTIVE: "true"
+      N8N_WEBHOOK_SECRET: ${N8N_WEBHOOK_SECRET:?Set N8N_WEBHOOK_SECRET in .env}
+      DB_TYPE: postgresdb
+      DB_POSTGRESDB_HOST: postgres
+      DB_POSTGRESDB_PORT: 5432
+      DB_POSTGRESDB_DATABASE: ${POSTGRES_DB:-phishguard}
+      DB_POSTGRESDB_USER: ${POSTGRES_USER:-phishguard}
+      DB_POSTGRESDB_PASSWORD: ${POSTGRES_PASSWORD}
+      VIRUSTOTAL_API_KEY: ${VIRUSTOTAL_API_KEY:-}
+      GOOGLE_SAFE_BROWSING_API_KEY: ${GOOGLE_SAFE_BROWSING_API_KEY:-}
+      URLHAUS_AUTH_KEY: ${URLHAUS_AUTH_KEY:-}
+      OLLAMA_BASE_URL: http://ollama:11434
+      OLLAMA_MODEL: ${OLLAMA_MODEL:-llama3.1:8b}
+      HINDSIGHT_BASE_URL: http://hindsight:8888
+    ports:
+      - "127.0.0.1:5678:5678"
+    volumes:
+      - n8n_data:/home/node/.n8n
+      - ./n8n/workflows:/workflows:ro
+    depends_on:
+      postgres:
+        condition: service_healthy
+      ollama:
+        condition: service_started
+      hindsight:
+        condition: service_started
+    networks:
+      - phishguard_internal
+
+  backend:
+    build:
+      context: ./backend
+    restart: unless-stopped
+    environment:
+      PORT: 8080
+      POSTGRES_HOST: postgres
+      POSTGRES_PORT: 5432
+      POSTGRES_DB: ${POSTGRES_DB:-phishguard}
+      POSTGRES_USER: ${POSTGRES_USER:-phishguard}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+      N8N_WEBHOOK_URL: http://n8n:5678/webhook/phishguard-analyze
+      N8N_REVIEW_WEBHOOK_URL: http://n8n:5678/webhook/phishguard-review
+      N8N_WEBHOOK_SECRET: ${N8N_WEBHOOK_SECRET}
+      FILE_PROCESSOR_URL: http://file_processor:8090
+      MAX_UPLOAD_SIZE_BYTES: ${MAX_UPLOAD_SIZE_BYTES:-10485760}
+    ports:
+      - "8080:8080"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      file_processor:
+        condition: service_started
+      n8n:
+        condition: service_started
+    networks:
+      - phishguard_internal
+
+volumes:
+  pg_data:
+  ollama_data:
+  clamav_data:
+  n8n_data:
+
+networks:
+  phishguard_internal:
+    driver: bridge

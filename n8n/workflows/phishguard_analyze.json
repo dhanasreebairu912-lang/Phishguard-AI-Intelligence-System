@@ -1,0 +1,189 @@
+{
+  "name": "PhishGuard - Analysis Pipeline",
+  "nodes": [
+    {
+      "id": "webhook-analyze",
+      "name": "Secure Analyze Webhook",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [180, 320],
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "phishguard-analyze",
+        "responseMode": "responseNode",
+        "authentication": "headerAuth"
+      }
+    },
+    {
+      "id": "validate-payload",
+      "name": "Validate & Normalize Indicators",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [420, 320],
+      "parameters": {
+        "jsCode": "const body = $json.body || {};\nif (!body.sanitized_content) { throw new Error('Missing sanitized_content'); }\nconst urlRegex = /https?:\\/\\/[^\\s<>\"']+/gi;\nconst urls = [...new Set((body.sanitized_content.match(urlRegex) || []).slice(0, 5))];\nreturn [{ json: { ...body, urls, received_at: new Date().toISOString() } }];"
+      }
+    },
+    {
+      "id": "vt-check",
+      "name": "VirusTotal URL Check",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [700, 120],
+      "onError": "continueRegularOutput",
+      "parameters": {
+        "method": "GET",
+        "url": "=https://www.virustotal.com/api/v3/urls/{{ Buffer.from($json.urls[0] || '').toString('base64url') }}",
+        "options": { "timeout": 6000 },
+        "headerParameters": {
+          "parameters": [{ "name": "x-apikey", "value": "={{ $env.VIRUSTOTAL_API_KEY }}" }]
+        }
+      }
+    },
+    {
+      "id": "gsb-check",
+      "name": "Google Safe Browsing Check",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [700, 280],
+      "onError": "continueRegularOutput",
+      "parameters": {
+        "method": "POST",
+        "url": "=https://safebrowsing.googleapis.com/v4/threatMatches:find?key={{ $env.GOOGLE_SAFE_BROWSING_API_KEY }}",
+        "options": { "timeout": 6000 },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ client: { clientId: 'phishguard', clientVersion: '1.0' }, threatInfo: { threatTypes: ['MALWARE', 'SOCIAL_ENGINEERING', 'UNWANTED_SOFTWARE'], platformTypes: ['ANY_PLATFORM'], threatEntryTypes: ['URL'], threatEntries: ($json.urls || []).map(u => ({ url: u })) } }) }}"
+      }
+    },
+    {
+      "id": "urlhaus-check",
+      "name": "URLhaus Lookup",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [700, 440],
+      "onError": "continueRegularOutput",
+      "parameters": {
+        "method": "POST",
+        "url": "https://urlhaus-api.abuse.ch/v1/url/",
+        "options": { "timeout": 6000 },
+        "sendBody": true,
+        "contentType": "form-urlencoded",
+        "headerParameters": {
+          "parameters": [{ "name": "Auth-Key", "value": "={{ $env.URLHAUS_AUTH_KEY }}" }]
+        },
+        "bodyParameters": {
+          "parameters": [{ "name": "url", "value": "={{ $json.urls[0] || '' }}" }]
+        }
+      }
+    },
+    {
+      "id": "hindsight-recall",
+      "name": "Hindsight Recall Verified Patterns",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [700, 600],
+      "onError": "continueRegularOutput",
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $env.HINDSIGHT_BASE_URL }}/v1/banks/verified_scam_patterns/recall",
+        "options": { "timeout": 6000 },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ query: $json.sanitized_content.slice(0, 2000), max_results: 5 }) }}"
+      }
+    },
+    {
+      "id": "merge-evidence",
+      "name": "Merge Intel & Memory Evidence",
+      "type": "n8n-nodes-base.merge",
+      "typeVersion": 3,
+      "position": [980, 320],
+      "parameters": { "mode": "combine", "combinationMode": "multiplex" }
+    },
+    {
+      "id": "ollama-analyze",
+      "name": "Ollama Local AI Analysis",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [1220, 320],
+      "onError": "continueRegularOutput",
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $env.OLLAMA_BASE_URL }}/api/generate",
+        "options": { "timeout": 30000 },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ model: $env.OLLAMA_MODEL || 'llama3.1:8b', format: 'json', stream: false, prompt: 'Analyze the sanitized submission JSON and return risk_score, category, verdict (UNVERIFIED_REPORT or NOT_CONFIRMED only), confidence, reasoning, supporting_evidence, conflicting_evidence, recommended_action, requires_human_review. Content: ' + JSON.stringify($json) }) }}"
+      }
+    },
+    {
+      "id": "score-and-verdict",
+      "name": "Validate AI JSON & Score Evidence",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1460, 320],
+      "parameters": {
+        "jsCode": "// Never treat failed intel or invalid AI JSON as clean.\nconst raw = $json.response;\nlet ai = { available: false, verdict: 'UNVERIFIED_REPORT', risk_score: 0, requires_human_review: true };\ntry { const parsed = JSON.parse(raw); if (typeof parsed.risk_score === 'number') { ai = { ...parsed, available: true, verdict: parsed.verdict === 'CONFIRMED_SCAM' ? 'UNVERIFIED_REPORT' : parsed.verdict }; } } catch (e) { ai.error = 'Invalid AI JSON'; }\nreturn [{ json: { ai, final_verdict: ai.available ? ai.verdict : 'UNVERIFIED_REPORT', requires_human_review: true, note: 'API failures never produce a clean result.' } }];"
+      }
+    },
+    {
+      "id": "postgres-insert",
+      "name": "Store Report in PostgreSQL",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.4,
+      "position": [1700, 320],
+      "onError": "continueErrorOutput",
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "INSERT INTO audit_logs (actor, action, details) VALUES ('n8n-pipeline', 'ANALYSIS_COMPLETED', $1::jsonb);",
+        "options": {}
+      }
+    },
+    {
+      "id": "respond-ok",
+      "name": "Respond to Dart Backend",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [1940, 260],
+      "parameters": { "respondWith": "json", "responseBody": "={{ JSON.stringify($json) }}" }
+    },
+    {
+      "id": "respond-error",
+      "name": "Respond Error (Never Safe)",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [1940, 440],
+      "parameters": {
+        "respondWith": "json",
+        "options": { "responseCode": 502 },
+        "responseBody": "={{ JSON.stringify({ verdict: 'UNVERIFIED_REPORT', requires_human_review: true, error: 'Workflow step failed; do not treat as safe.' }) }}"
+      }
+    }
+  ],
+  "connections": {
+    "Secure Analyze Webhook": { "main": [[{ "node": "Validate & Normalize Indicators", "type": "main", "index": 0 }]] },
+    "Validate & Normalize Indicators": {
+      "main": [[
+        { "node": "VirusTotal URL Check", "type": "main", "index": 0 },
+        { "node": "Google Safe Browsing Check", "type": "main", "index": 0 },
+        { "node": "URLhaus Lookup", "type": "main", "index": 0 },
+        { "node": "Hindsight Recall Verified Patterns", "type": "main", "index": 0 }
+      ]]
+    },
+    "VirusTotal URL Check": { "main": [[{ "node": "Merge Intel & Memory Evidence", "type": "main", "index": 0 }]] },
+    "Google Safe Browsing Check": { "main": [[{ "node": "Merge Intel & Memory Evidence", "type": "main", "index": 0 }]] },
+    "URLhaus Lookup": { "main": [[{ "node": "Merge Intel & Memory Evidence", "type": "main", "index": 0 }]] },
+    "Hindsight Recall Verified Patterns": { "main": [[{ "node": "Merge Intel & Memory Evidence", "type": "main", "index": 0 }]] },
+    "Merge Intel & Memory Evidence": { "main": [[{ "node": "Ollama Local AI Analysis", "type": "main", "index": 0 }]] },
+    "Ollama Local AI Analysis": { "main": [[{ "node": "Validate AI JSON & Score Evidence", "type": "main", "index": 0 }]] },
+    "Validate AI JSON & Score Evidence": { "main": [[{ "node": "Store Report in PostgreSQL", "type": "main", "index": 0 }]] },
+    "Store Report in PostgreSQL": {
+      "main": [
+        [{ "node": "Respond to Dart Backend", "type": "main", "index": 0 }],
+        [{ "node": "Respond Error (Never Safe)", "type": "main", "index": 0 }]
+      ]
+    }
+  },
+  "settings": { "executionOrder": "v1" }
+}
